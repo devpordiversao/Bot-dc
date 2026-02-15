@@ -1,119 +1,247 @@
-
 import discord
-from discord.ext import commands
-from discord.ui import View, Button, Modal, TextInput
+from discord import app_commands
+from discord.ext import commands, tasks
 import json
 import os
+import asyncio
 
 TOKEN = os.getenv("TOKEN")
+
+STAFF_ROLES = ["Moderador彡「🛡」", "Supervisor 👨‍💻"]
+CATEGORIA_TICKETS = "彡   •「🛡」 Suporte"
 
 intents = discord.Intents.default()
 intents.message_content = True
 intents.members = True
 
 bot = commands.Bot(command_prefix="!", intents=intents)
+tree = bot.tree
 
-def carregar_config():
-    with open("config.json", "r") as f:
+# ---------------- JSON ----------------
+
+def load_data():
+    if not os.path.exists("data.json"):
+        with open("data.json", "w") as f:
+            json.dump({"paineis": {}, "autos": {}}, f)
+    with open("data.json", "r") as f:
         return json.load(f)
 
-def salvar_config(data):
-    with open("config.json", "w") as f:
+def save_data(data):
+    with open("data.json", "w") as f:
         json.dump(data, f, indent=4)
 
-class EditarPainelModal(Modal, title="Editar Painel"):
-    titulo = TextInput(label="Título", required=True)
-    descricao = TextInput(label="Descrição", style=discord.TextStyle.paragraph)
-    rodape = TextInput(label="Rodapé")
-    cor = TextInput(label="Cor HEX (ex: 5865F2)")
+# ---------------- PERMISSÃO ----------------
 
-    async def on_submit(self, interaction: discord.Interaction):
-        config = carregar_config()
-        config["painel"]["titulo"] = self.titulo.value
-        config["painel"]["descricao"] = self.descricao.value
-        config["painel"]["rodape"] = self.rodape.value
-        config["painel"]["cor"] = int(self.cor.value, 16)
-        salvar_config(config)
-        await interaction.response.send_message("✅ Painel atualizado! Use !painel novamente.", ephemeral=True)
+def is_staff(member):
+    return any(role.name in STAFF_ROLES for role in member.roles)
 
-class TicketView(View):
-    def __init__(self):
-        super().__init__(timeout=None)
-        fechar = Button(label="Fechar Ticket", style=discord.ButtonStyle.red, emoji="🔒")
-        fechar.callback = self.fechar_ticket
-        self.add_item(fechar)
+# ---------------- VIEW TICKET ----------------
 
-    async def fechar_ticket(self, interaction: discord.Interaction):
-        await interaction.response.send_message("🔒 Ticket será fechado em 5 segundos...")
-        await interaction.channel.delete(delay=5)
-
-class PainelView(View):
+class TicketView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
-        abrir = Button(label="Abrir Ticket", style=discord.ButtonStyle.green, emoji="🎫")
-        abrir.callback = self.abrir_ticket
-        self.add_item(abrir)
+    @discord.ui.button(label="Fechar Ticket", style=discord.ButtonStyle.red)
+    async def fechar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not is_staff(interaction.user):
+            await interaction.response.send_message("Sem permissão.", ephemeral=True)
+            return
+        await interaction.response.send_message("Fechando em 3s...")
+        await asyncio.sleep(3)
+        await interaction.channel.delete()
 
-        editar = Button(label="Editar Painel", style=discord.ButtonStyle.blurple, emoji="✏")
-        editar.callback = self.editar_painel
-        self.add_item(editar)
+# ---------------- VIEW PAINEL ----------------
 
-    async def abrir_ticket(self, interaction: discord.Interaction):
-        guild = interaction.guild
-        user = interaction.user
+class PainelView(discord.ui.View):
+    def __init__(self, painel_id):
+        super().__init__(timeout=None)
+        self.painel_id = painel_id
 
-        categoria = discord.utils.get(guild.categories, name="Tickets")
+    @discord.ui.button(label="Abrir Ticket", style=discord.ButtonStyle.green)
+    async def abrir(self, interaction: discord.Interaction, button: discord.ui.Button):
+
+        # Anti duplicado
+        for channel in interaction.guild.channels:
+            if channel.name == f"ticket-{interaction.user.id}":
+                await interaction.response.send_message("Você já tem ticket aberto.", ephemeral=True)
+                return
+
+        categoria = discord.utils.get(interaction.guild.categories, name=CATEGORIA_TICKETS)
         if not categoria:
-            categoria = await guild.create_category("Tickets")
+            categoria = await interaction.guild.create_category(CATEGORIA_TICKETS)
 
-        canal = await guild.create_text_channel(
-            name=f"ticket-{user.name}",
+        overwrites = {
+            interaction.guild.default_role: discord.PermissionOverwrite(read_messages=False),
+            interaction.user: discord.PermissionOverwrite(read_messages=True),
+        }
+
+        for role in interaction.guild.roles:
+            if role.name in STAFF_ROLES:
+                overwrites[role] = discord.PermissionOverwrite(read_messages=True)
+
+        channel = await interaction.guild.create_text_channel(
+            name=f"ticket-{interaction.user.id}",
             category=categoria,
-            overwrites={
-                guild.default_role: discord.PermissionOverwrite(read_messages=False),
-                user: discord.PermissionOverwrite(read_messages=True, send_messages=True),
-                guild.me: discord.PermissionOverwrite(read_messages=True)
-            }
+            overwrites=overwrites
         )
 
-        config = carregar_config()
+        data = load_data()
+        painel = data["paineis"][self.painel_id]
 
         embed = discord.Embed(
-            title=config["ticket"]["titulo"],
-            description=config["ticket"]["descricao"],
-            color=config["ticket"]["cor"]
+            title=painel["titulo"],
+            description=painel["descricao"],
+            color=int(painel["cor"], 16)
         )
-        embed.set_footer(text=config["ticket"]["rodape"])
 
-        await canal.send(user.mention, embed=embed, view=TicketView())
-        await interaction.response.send_message(f"✅ Ticket criado: {canal.mention}", ephemeral=True)
+        if painel["imagem"]:
+            embed.set_image(url=painel["imagem"])
 
-    async def editar_painel(self, interaction: discord.Interaction):
-        if not interaction.user.guild_permissions.administrator:
-            await interaction.response.send_message("❌ Apenas administradores.", ephemeral=True)
-            return
+        await channel.send(interaction.user.mention, embed=embed, view=TicketView())
+        await interaction.response.send_message("Ticket criado!", ephemeral=True)
 
-        await interaction.response.send_modal(EditarPainelModal())
+# ---------------- COMANDOS ----------------
 
-@bot.command()
-@commands.has_permissions(administrator=True)
-async def painel(ctx):
-    config = carregar_config()
+@tree.command(name="painel", description="Criar ou editar painel")
+@app_commands.describe(
+    id="ID do painel",
+    titulo="Título",
+    descricao="Descrição",
+    cor="Cor HEX (ex: 5865F2)",
+    imagem="Link da imagem (opcional)"
+)
+async def painel(interaction: discord.Interaction, id: str, titulo: str, descricao: str, cor: str, imagem: str = ""):
+    if not is_staff(interaction.user):
+        await interaction.response.send_message("Sem permissão.", ephemeral=True)
+        return
+
+    data = load_data()
+    data["paineis"][id] = {
+        "titulo": titulo,
+        "descricao": descricao,
+        "cor": cor,
+        "imagem": imagem
+    }
+    save_data(data)
+
+    await interaction.response.send_message(f"Painel `{id}` salvo!")
+
+@tree.command(name="set_painel", description="Enviar painel no canal")
+@app_commands.describe(id="ID do painel")
+async def set_painel(interaction: discord.Interaction, id: str):
+    if not is_staff(interaction.user):
+        await interaction.response.send_message("Sem permissão.", ephemeral=True)
+        return
+
+    data = load_data()
+
+    if id not in data["paineis"]:
+        await interaction.response.send_message("Painel não existe.", ephemeral=True)
+        return
+
+    painel = data["paineis"][id]
 
     embed = discord.Embed(
-        title=config["painel"]["titulo"],
-        description=config["painel"]["descricao"],
-        color=config["painel"]["cor"]
+        title=painel["titulo"],
+        description=painel["descricao"],
+        color=int(painel["cor"], 16)
     )
-    embed.set_footer(text=config["painel"]["rodape"])
 
-    await ctx.send(embed=embed, view=PainelView())
+    if painel["imagem"]:
+        embed.set_image(url=painel["imagem"])
+
+    await interaction.channel.send(embed=embed, view=PainelView(id))
+    await interaction.response.send_message("Painel enviado!", ephemeral=True)
+
+# ---------------- AUTO MENSAGEM ----------------
+
+async def auto_loop():
+    await bot.wait_until_ready()
+    while not bot.is_closed():
+        data = load_data()
+        for auto_id, auto in data["autos"].items():
+            channel = bot.get_channel(auto["canal"])
+            if channel:
+                if auto["embed"]:
+                    embed = discord.Embed(
+                        title=auto["titulo"],
+                        description=auto["descricao"],
+                        color=int(auto["cor"], 16)
+                    )
+                    if auto["imagem"]:
+                        embed.set_image(url=auto["imagem"])
+                    await channel.send(embed=embed)
+                else:
+                    await channel.send(auto["descricao"])
+        await asyncio.sleep(60)
+
+@tree.command(name="automensagem", description="Criar mensagem automática")
+@app_commands.describe(
+    id="ID da automensagem",
+    canal="Canal",
+    tempo="Tempo em minutos",
+    embed="True para embed, False para normal",
+    titulo="Título (se embed)",
+    descricao="Descrição",
+    cor="Cor HEX (se embed)",
+    imagem="Link da imagem"
+)
+async def automensagem(interaction: discord.Interaction, id: str, canal: discord.TextChannel, tempo: int, embed: bool, titulo: str = "", descricao: str = "", cor: str = "5865F2", imagem: str = ""):
+    if not is_staff(interaction.user):
+        await interaction.response.send_message("Sem permissão.", ephemeral=True)
+        return
+
+    data = load_data()
+    data["autos"][id] = {
+        "canal": canal.id,
+        "tempo": tempo,
+        "embed": embed,
+        "titulo": titulo,
+        "descricao": descricao,
+        "cor": cor,
+        "imagem": imagem
+    }
+    save_data(data)
+
+    await interaction.response.send_message("Automensagem salva!")
+
+@tree.command(name="deleteauto", description="Deletar automensagem")
+@app_commands.describe(id="ID da automensagem")
+async def deleteauto(interaction: discord.Interaction, id: str):
+    if not is_staff(interaction.user):
+        await interaction.response.send_message("Sem permissão.", ephemeral=True)
+        return
+
+    data = load_data()
+    if id in data["autos"]:
+        del data["autos"][id]
+        save_data(data)
+        await interaction.response.send_message("Automensagem removida!")
+    else:
+        await interaction.response.send_message("ID não encontrada.", ephemeral=True)
+
+@tree.command(name="help", description="Ver comandos")
+async def help_cmd(interaction: discord.Interaction):
+    embed = discord.Embed(
+        title="Comandos",
+        description="""
+/painel  
+/set_painel  
+/automensagem  
+/deleteauto  
+/help
+        """,
+        color=0x5865F2
+    )
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+# ---------------- READY ----------------
 
 @bot.event
 async def on_ready():
-    print(f"Bot online como {bot.user}")
-    bot.add_view(PainelView())
+    await tree.sync()
     bot.add_view(TicketView())
+    print(f"Bot online como {bot.user}")
 
+bot.loop.create_task(auto_loop())
 bot.run(TOKEN)
